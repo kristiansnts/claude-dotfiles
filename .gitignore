@@ -1,0 +1,7 @@
+# Never sync these — device-specific
+*.db
+*.db-shm
+*.db-wal
+settings.json
+history.jsonl
+stats-cache.json
