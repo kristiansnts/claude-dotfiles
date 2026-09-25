@@ -64,6 +64,7 @@ echo "Found $(printf '%s\n' "$CHANGED_FILES" | wc -l | xargs) changed files"
 # ── Walk the changed set ──────────────────────────────────────────────────────
 stale=0
 pruned=0
+touched=()
 while IFS= read -r file_path; do
   # Skip non-source files
   case "$file_path" in
@@ -97,11 +98,22 @@ while IFS= read -r file_path; do
   sqlite3 "$DB" \
     "UPDATE files SET content_hash='$HASH' WHERE project_id=$PROJECT_ID AND key='$FILE_KEY'"
   stale=$((stale + 1))
+  touched+=("$file_path")
 done <<< "$CHANGED_FILES"
+
+# Rebuild dependency edges for the files that changed. Skipped silently if the
+# extractor or python3 is unavailable — the rest of the sync still stands.
+# (bash 3.2 on macOS errors on "${arr[@]}" when empty under set -u)
+if [ ${#touched[@]} -gt 0 ] && [ -x "$HOME/.claude/scripts/extract-imports.py" ]; then
+  python3 "$HOME/.claude/scripts/extract-imports.py" \
+    "$PROJECT_ID" "$PROJECT_PATH" --changed "${touched[@]}" 2>/dev/null || true
+fi
 
 sqlite3 "$DB" "UPDATE projects SET last_sync_sha='$HEAD_SHA' WHERE id=$PROJECT_ID"
 
 TOTAL_STALE=$(sqlite3 "$DB" \
   "SELECT COUNT(*) FROM files WHERE project_id=$PROJECT_ID AND content_hash IS NOT desc_hash")
 
-echo "Sync complete — $stale touched, $pruned pruned, $TOTAL_STALE awaiting description refresh"
+EDGES=$(sqlite3 "$DB" "SELECT COUNT(*) FROM imports WHERE project_id=$PROJECT_ID")
+
+echo "Sync complete — $stale touched, $pruned pruned, $TOTAL_STALE awaiting description refresh, $EDGES edges"

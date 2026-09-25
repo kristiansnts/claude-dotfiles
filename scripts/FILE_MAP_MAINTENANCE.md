@@ -57,7 +57,40 @@ is deliberate: existing descriptions were grandfathered rather than flagging all
 
 ---
 
-## 3. Recording decisions
+## 3. Dependency edges
+
+**Script:** `~/.claude/scripts/extract-imports.py`
+
+Sync calls it with `--changed <paths>` for the files it just hashed, so the graph
+stays current without rereading the project. A full rebuild is
+`extract-imports.py <project_id>`; both produce the same result, since the
+incremental path replaces each touched file's outgoing edges rather than merging.
+
+Resolvers: TypeScript/JavaScript (relative, `tsconfig` paths, and the ESM habit of
+writing `./x.js` for a file that is `./x.ts`), PHP (PSR-4 from `composer.json`),
+Python (absolute, explicit relative, and bare names resolved against the importing
+file's own directory). Go is absent on purpose — it imports directories, not files,
+which needs a different edge model.
+
+Only edges between mapped files are stored. Unresolved specifiers are almost all
+external packages, which the map has nothing to point at.
+
+```bash
+# what breaks if this file changes
+sqlite3 ~/.claude/file-map.db \
+  "SELECT f.key, f.path, f.description FROM imports i
+   JOIN files f ON f.key = i.from_key AND f.project_id = i.project_id
+   WHERE i.project_id = <id> AND i.to_key = '<key>'"
+
+# load-bearing files, most depended-on first
+sqlite3 ~/.claude/file-map.db \
+  "SELECT to_key, COUNT(*) FROM imports WHERE project_id = <id>
+   GROUP BY to_key ORDER BY COUNT(*) DESC LIMIT 10"
+```
+
+---
+
+## 4. Recording decisions
 
 This replaces the old post-edit logging rule, which recorded that a file was
 touched — information git already had, and which said nothing about why.
@@ -77,7 +110,7 @@ Decisions are never deleted by sync, including when the file they scope is prune
 
 ---
 
-## 4. Flow
+## 5. Flow
 
 ```
 Session start
@@ -95,7 +128,7 @@ After deciding something non-obvious: INSERT INTO decisions
 
 ---
 
-## 5. Maintenance commands
+## 6. Maintenance commands
 
 ```bash
 # status for one project
@@ -120,7 +153,7 @@ done
 
 ---
 
-## 6. Verification
+## 7. Verification
 
 ```bash
 # hook active

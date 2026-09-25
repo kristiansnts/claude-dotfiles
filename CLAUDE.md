@@ -95,6 +95,9 @@ sqlite3 ~/.claude/file-map.db \
 
 ### Who Imports This File
 
+Edges are maintained by `~/.claude/scripts/extract-imports.py`, which sync runs for
+changed files. TypeScript, PHP and Python only; external packages are not edges.
+
 ```bash
 sqlite3 ~/.claude/file-map.db \
   "SELECT f.key, f.path, f.description FROM imports i

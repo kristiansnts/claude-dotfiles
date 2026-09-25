@@ -91,6 +91,19 @@ Process files in batches — 10 inserts per sqlite3 call using multiple VALUES o
 
 ---
 
+## Phase 3b — Build the dependency graph
+
+Once every file is mapped, populate the edges in one pass:
+
+```bash
+~/.claude/scripts/extract-imports.py <project_id>
+```
+
+It resolves TypeScript/JavaScript, PHP and Python imports against the files just
+registered, so it must run *after* Phase 3. Sync keeps it current from then on.
+
+---
+
 ## Phase 4 — Infer architecture patterns
 
 After mapping files, identify patterns by scanning the file list and reading key files:
