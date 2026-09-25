@@ -71,13 +71,21 @@ grep -E "^export (default |function |const |class |type |interface |enum )" <fil
 - For Tier 1 files: Read the file (first 60 lines is enough), then write a one-sentence description (present tense, capital start, no period)
 - For Tier 2 files: Infer from the file path + exported names — do NOT read the file unless the path is ambiguous
 
-**Insert into file-map.db** — use `INSERT OR IGNORE` to safely handle rescans:
+**Insert into file-map.db.** `INSERT OR IGNORE` makes rescans safe: `files` has a
+UNIQUE constraint on `(project_id, path)`, so a path already mapped is skipped
+rather than duplicated under a second key.
+
+Set both hashes on insert — the description is being written right now, so the row
+starts fresh and only goes stale when the file later changes:
 
 ```bash
+HASH=$(git hash-object <rel_path>)
 sqlite3 ~/.claude/file-map.db \
-  "INSERT OR IGNORE INTO files (key, project_id, path, description, exports)
-   VALUES ('<key>', <project_id>, '<rel_path>', '<description>', '<exports>')"
+  "INSERT OR IGNORE INTO files (key, project_id, path, description, exports, content_hash, desc_hash)
+   VALUES ('<key>', <project_id>, '<rel_path>', '<description>', '<exports>', '$HASH', '$HASH')"
 ```
+
+Outside a git repo, leave both hashes NULL — staleness tracking needs git.
 
 Process files in batches — 10 inserts per sqlite3 call using multiple VALUES or semicolons to stay efficient.
 
@@ -163,10 +171,20 @@ sqlite3 ~/.claude/file-map.db \
    WHERE project_id = <PROJECT_ID>
    AND (description LIKE '%<keyword>%' OR path LIKE '%<keyword>%')"
 
-# Log a change
+# Standing decisions — read before editing anything they scope
 sqlite3 ~/.claude/file-map.db \
-  "INSERT INTO updates (project_id, file_key, datetime, changes)
-   VALUES (<PROJECT_ID>, '<key>', '<YYYY/MM/DD HH:mm>', '<what changed>')"
+  "SELECT date, scope_key, what, why FROM decisions
+   WHERE project_id = <PROJECT_ID> ORDER BY date DESC"
+
+# Record a decision — only what the code cannot tell you. Never log edits; git has those.
+sqlite3 ~/.claude/file-map.db \
+  "INSERT INTO decisions (project_id, scope_key, date, what, why, alternatives)
+   VALUES (<PROJECT_ID>, '<key|dir|NULL>', '<YYYY/MM/DD HH:mm>', '<what>', '<why>', '<rejected>')"
+
+# Refresh a description that no longer fits the file you just read
+sqlite3 ~/.claude/file-map.db \
+  "UPDATE files SET description='<new>', exports='<new>', desc_hash=content_hash
+   WHERE project_id = <PROJECT_ID> AND key = '<key>'"
 ```
 ```
 

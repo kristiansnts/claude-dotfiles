@@ -1,19 +1,22 @@
 #!/bin/bash
-# sync-file-map.sh — Sync file map from git history
+# sync-file-map.sh — Refresh derived file data against git history.
 # Usage: sync-file-map.sh [project_id] [project_path]
-# If no args, auto-detects from current directory
+#
+# Marks changed files stale (content_hash != desc_hash) so descriptions get
+# rewritten lazily, and prunes rows for files that no longer exist.
+# Change history itself is NOT stored — git already holds it.
 
 set -euo pipefail
 
 DB="$HOME/.claude/file-map.db"
 
-# Auto-detect project if not provided
+# ── Resolve project ───────────────────────────────────────────────────────────
 if [ $# -eq 0 ]; then
-  PROJECT_PATH=$(pwd)
-  PROJECT_ID=$(sqlite3 "$DB" "SELECT id FROM projects WHERE path = '$PROJECT_PATH'" 2>/dev/null || echo "")
-
+  PROJECT_PATH="$(pwd)"
+  PROJECT_ID=$(sqlite3 "$DB" \
+    "SELECT id FROM projects WHERE path = '${PROJECT_PATH//\'/\'\'}'" 2>/dev/null || echo "")
   if [ -z "$PROJECT_ID" ]; then
-    echo "Error: Project not registered in file map. Run from project root or pass project_id." >&2
+    echo "Error: Project not registered in file map. Run /init-project first." >&2
     exit 1
   fi
 else
@@ -21,37 +24,46 @@ else
   PROJECT_PATH=${2:-$(sqlite3 "$DB" "SELECT path FROM projects WHERE id = $PROJECT_ID")}
 fi
 
+# ── Guards: path must exist, be a git repo, and have commits ─────────────────
+[ -d "$PROJECT_PATH" ] || exit 0
+cd "$PROJECT_PATH"
+git rev-parse --git-dir >/dev/null 2>&1 || exit 0
+
+HEAD_SHA=$(git rev-parse HEAD 2>/dev/null || echo "")
+[ -z "$HEAD_SHA" ] && exit 0
+
 echo "Syncing file map for project $PROJECT_ID at $PROJECT_PATH"
 
-# Get last sync time from most recent update
-LAST_SYNC=$(sqlite3 "$DB" "SELECT MAX(datetime) FROM updates WHERE project_id = $PROJECT_ID" 2>/dev/null || echo "")
+LAST_SHA=$(sqlite3 "$DB" "SELECT COALESCE(last_sync_sha,'') FROM projects WHERE id = $PROJECT_ID")
 
-# If no prior sync, use project creation or fallback to 1 week ago
-if [ -z "$LAST_SYNC" ] || [ "$LAST_SYNC" = "" ]; then
-  SINCE="1 week ago"
-  echo "No prior sync found, checking last week of git history"
-else
-  # Convert YYYY/MM/DD HH:mm to git-compatible format
-  SINCE=$(echo "$LAST_SYNC" | sed 's|/|-|g' | sed 's| |T|')
-  echo "Last sync: $LAST_SYNC, checking git log since $SINCE"
+# A watermark from rewritten history is unusable — fall back to baseline
+if [ -n "$LAST_SHA" ] && ! git cat-file -e "${LAST_SHA}^{commit}" 2>/dev/null; then
+  echo "  watermark ${LAST_SHA:0:8} no longer in history — resetting baseline"
+  LAST_SHA=""
 fi
 
-cd "$PROJECT_PATH"
+# ── Collect the changed set ───────────────────────────────────────────────────
+COMMITTED=""
+if [ -z "$LAST_SHA" ]; then
+  echo "  no watermark — establishing baseline at ${HEAD_SHA:0:8}"
+elif [ "$LAST_SHA" != "$HEAD_SHA" ]; then
+  COMMITTED=$(git diff --name-only "$LAST_SHA" "$HEAD_SHA" 2>/dev/null || true)
+fi
+UNCOMMITTED=$(git diff --name-only HEAD 2>/dev/null || true)
 
-# Get changed files since last sync
-CHANGED_FILES=$(git log --since="$SINCE" --name-only --pretty=format: | sort -u | grep -v '^$' || true)
+CHANGED_FILES=$(printf '%s\n%s\n' "$COMMITTED" "$UNCOMMITTED" | sort -u | grep -v '^$' || true)
 
 if [ -z "$CHANGED_FILES" ]; then
+  sqlite3 "$DB" "UPDATE projects SET last_sync_sha='$HEAD_SHA' WHERE id=$PROJECT_ID"
   echo "No changes since last sync"
   exit 0
 fi
 
-# Current datetime in file map format
-NOW=$(date -u '+%Y/%m/%d %H:%M')
+echo "Found $(printf '%s\n' "$CHANGED_FILES" | wc -l | xargs) changed files"
 
-echo "Found $(echo "$CHANGED_FILES" | wc -l | xargs) changed files"
-
-# Process each changed file
+# ── Walk the changed set ──────────────────────────────────────────────────────
+stale=0
+pruned=0
 while IFS= read -r file_path; do
   # Skip non-source files
   case "$file_path" in
@@ -59,31 +71,37 @@ while IFS= read -r file_path; do
       continue ;;
   esac
 
-  # Check if file still exists
+  esc=${file_path//\'/\'\'}
+  FILE_KEY=$(sqlite3 "$DB" \
+    "SELECT key FROM files WHERE project_id = $PROJECT_ID AND path = '$esc' LIMIT 1" 2>/dev/null || echo "")
+
+  # Not mapped yet — /init-project registers new files with a real description
+  [ -z "$FILE_KEY" ] && continue
+
+  # Gone from disk: prune the row and any dependency edges touching it.
+  # Authored rows (decisions, notes) are deliberately left alone.
   if [ ! -f "$file_path" ]; then
-    echo "  [DELETED] $file_path"
+    sqlite3 "$DB" "
+      DELETE FROM imports WHERE project_id=$PROJECT_ID
+                            AND (from_key='$FILE_KEY' OR to_key='$FILE_KEY');
+      DELETE FROM files   WHERE project_id=$PROJECT_ID AND key='$FILE_KEY';"
+    echo "  [PRUNED] $file_path"
+    pruned=$((pruned + 1))
     continue
   fi
 
-  # Get git log for this file since last sync
-  COMMIT_MSG=$(git log --since="$SINCE" --pretty=format:"%s" -- "$file_path" | head -1)
-
-  if [ -z "$COMMIT_MSG" ]; then
-    COMMIT_MSG="Updated $(basename "$file_path")"
-  fi
-
-  # Look up file key by path (more reliable than generating)
-  FILE_KEY=$(sqlite3 "$DB" "SELECT key FROM files WHERE project_id = $PROJECT_ID AND path = '$file_path'" 2>/dev/null || echo "")
-
-  if [ -z "$FILE_KEY" ]; then
-    # File not in map yet — skip (would need manual description + key)
-    # Silent skip to avoid noise — init-project will register new files properly
-    continue
-  else
-    # Log the change
-    sqlite3 "$DB" "INSERT INTO updates (project_id, file_key, datetime, changes) VALUES ($PROJECT_ID, '$FILE_KEY', '$NOW', '$(echo "$COMMIT_MSG" | sed "s/'/''/g")')" 2>/dev/null || true
-    echo "  [UPDATED] $file_path (key: $FILE_KEY) — $COMMIT_MSG"
-  fi
+  # Content changed → record the new hash. desc_hash stays behind until an
+  # agent rewrites the description, which is what marks the row stale.
+  HASH=$(git hash-object "$file_path" 2>/dev/null || echo "")
+  [ -z "$HASH" ] && continue
+  sqlite3 "$DB" \
+    "UPDATE files SET content_hash='$HASH' WHERE project_id=$PROJECT_ID AND key='$FILE_KEY'"
+  stale=$((stale + 1))
 done <<< "$CHANGED_FILES"
 
-echo "Sync complete at $NOW"
+sqlite3 "$DB" "UPDATE projects SET last_sync_sha='$HEAD_SHA' WHERE id=$PROJECT_ID"
+
+TOTAL_STALE=$(sqlite3 "$DB" \
+  "SELECT COUNT(*) FROM files WHERE project_id=$PROJECT_ID AND content_hash IS NOT desc_hash")
+
+echo "Sync complete — $stale touched, $pruned pruned, $TOTAL_STALE awaiting description refresh"

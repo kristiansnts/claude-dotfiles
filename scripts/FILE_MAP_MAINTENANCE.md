@@ -1,122 +1,120 @@
-# File Map Maintenance System
+# File Map Maintenance
 
-**Problem:** File map was going stale because updates weren't logged consistently → wasted tokens re-reading files.
+The map holds two kinds of data, and they are maintained in opposite ways.
 
-**Solution:** Option 3 + Option 4 — Automated sync + Enforced discipline
+| | Derived | Authored |
+| --- | --- | --- |
+| Tables | `files`, `imports` | `decisions`, `notes` |
+| Source | computed from the code | written by a person or agent |
+| If lost | rescan, identical result | gone forever |
+| Maintenance | never by hand — regenerate | never automatic — write deliberately |
+
+Everything below follows from that split. Derived data must be cheap to rebuild;
+authored data must survive every rebuild.
 
 ---
 
-## 1. Automated Sync (Option 3)
+## 1. Automated sync
 
-**Script:** `~/.claude/scripts/sync-file-map.sh`
+**Script:** `~/.claude/scripts/sync-file-map.sh`, run from the SessionStart hook.
 
-**What it does:**
-- Reads git log since last file map update
-- Matches changed files by path in file map DB
-- Logs commit messages as update entries
-- Runs automatically on SessionStart via hook
+Against `projects.last_sync_sha` (exact, unlike a timestamp) it walks the files git
+says changed and, for each one already in the map:
 
-**How it works:**
+- still on disk → stores the new `content_hash` from `git hash-object`
+- gone from disk → deletes the row and any `imports` edges touching it
+
+It does **not** record what changed. Git already holds that, with diffs, authors
+and SHAs; copying it into SQLite produced a lossy duplicate that grew without
+bound and was 80% tool-call noise.
+
+**Limits:** only touches files already in the map — `/init-project` registers new
+ones. Skips non-source files. Exits silently outside a git repo.
+
+---
+
+## 2. Staleness, and who clears it
+
+A row is stale when `content_hash IS NOT desc_hash`. Sync writes the first column;
+only an agent writes the second. So a changed file stays flagged until someone
+actually rereads it and rewrites the description.
+
 ```bash
-# Manual run from project root
+# what needs refreshing
+sqlite3 ~/.claude/file-map.db \
+  "SELECT key, path FROM files
+   WHERE project_id = <id> AND content_hash IS NOT desc_hash"
+
+# refresh one — do this when the file is already open, so it costs nothing extra
+sqlite3 ~/.claude/file-map.db \
+  "UPDATE files SET description='<new>', exports='<new>', desc_hash=content_hash
+   WHERE project_id = <id> AND key = '<key>'"
+```
+
+Both columns NULL means "never changed since migration" and reads as fresh. That
+is deliberate: existing descriptions were grandfathered rather than flagging all
+2.7k rows as work nobody would do.
+
+---
+
+## 3. Recording decisions
+
+This replaces the old post-edit logging rule, which recorded that a file was
+touched — information git already had, and which said nothing about why.
+
+Write a decision only when the reason cannot be recovered by reading the code:
+a constraint that governs future work, an alternative tried and rejected, a
+workaround whose cause is external.
+
+```bash
+sqlite3 ~/.claude/file-map.db \
+  "INSERT INTO decisions (project_id, scope_key, date, what, why, alternatives)
+   VALUES (<id>, '<key|dir|NULL>', '<YYYY/MM/DD HH:mm>', '<what>', '<why>', '<rejected>')"
+```
+
+`scope_key` may be a file key, a directory name, or NULL for project-wide.
+Decisions are never deleted by sync, including when the file they scope is pruned.
+
+---
+
+## 4. Flow
+
+```
+Session start
+  ↓
+sync-file-map.sh: hash changed files, prune deleted ones, advance watermark
+  ↓
+Agent sees FILES_MAPPED, DESCRIPTIONS_STALE, DECISIONS_RECORDED
+  ↓
+Before editing: query the map, then check standing decisions
+  ↓
+While editing: if a description no longer fits, rewrite it and clear the flag
+  ↓
+After deciding something non-obvious: INSERT INTO decisions
+```
+
+---
+
+## 5. Maintenance commands
+
+```bash
+# status for one project
+sqlite3 ~/.claude/file-map.db "
+  SELECT (SELECT COUNT(*) FROM files     WHERE project_id=<id>) AS files,
+         (SELECT COUNT(*) FROM files     WHERE project_id=<id>
+            AND content_hash IS NOT desc_hash)                  AS stale,
+         (SELECT COUNT(*) FROM imports   WHERE project_id=<id>) AS edges,
+         (SELECT COUNT(*) FROM decisions WHERE project_id=<id>) AS decisions"
+
+# projects whose path no longer exists on disk
+sqlite3 ~/.claude/file-map.db "SELECT id, path FROM projects" | while IFS='|' read -r id p; do
+  [ -d "$p" ] || echo "gone: $id $p"
+done
+
+# manual sync, if the hook did not run
 ~/.claude/scripts/sync-file-map.sh
 
-# Auto-runs on session start via session-start.sh hook
-```
-
-**Limitations:**
-- Only syncs files ALREADY in the map (won't register new files)
-- Uses git commit messages (may be less precise than manual logs)
-- Skips non-source files (*.md, *.json, *.lock, node_modules, etc.)
-
----
-
-## 2. Manual Logging Discipline (Option 4)
-
-**Memory Updated:** `feedback_pre_edit_protocol.md` → `file-map-protocol-mandatory.md`
-
-**New rules:**
-
-### Pre-Edit (BEFORE)
-Query file map FIRST before any Read/Edit:
-```bash
-sqlite3 ~/.claude/file-map.db \
-  "SELECT key, path, description, exports FROM files
-   WHERE project_id = 2
-   AND (description LIKE '%<keyword>%' OR path LIKE '%<keyword>%')"
-```
-
-### Post-Edit (AFTER — NEW!)
-Log EVERY Edit/Write immediately:
-```bash
-NOW=$(date -u '+%Y/%m/%d %H:%M')
-sqlite3 ~/.claude/file-map.db \
-  "INSERT INTO updates (project_id, file_key, datetime, changes)
-   VALUES (2, '<file_key>', '$NOW', '<one-line summary>')"
-```
-
-**Exceptions:** Skip logging for generated files (*.lock, dist/*), config (*.json, *.yml), docs (*.md except CLAUDE.md)
-
----
-
-## 3. Flow Diagram
-
-```
-Session Start
-  ↓
-SessionStart hook runs
-  ↓
-sync-file-map.sh auto-syncs from git
-  ↓
-Claude sees file map context
-  ↓
-[User asks for task]
-  ↓
-Claude queries file map (PRE-EDIT)
-  ↓
-Claude edits files
-  ↓
-Claude logs update (POST-EDIT) ← NEW REQUIREMENT
-  ↓
-Next session: file map is current
-```
-
----
-
-## 4. Token Savings Impact
-
-**Before:**
-- No file map query → read 5 files speculatively (1500 tokens)
-- No logging → next session re-reads same 5 files (1500 tokens)
-- Total: 3000 tokens wasted per task cycle
-
-**After:**
-- Query file map (20 tokens) → read 2 relevant files (600 tokens)
-- Log updates (10 tokens) → next session uses map (20 tokens)
-- Total: 650 tokens per task cycle
-
-**Savings:** ~75% token reduction on file operations
-
----
-
-## 5. Maintenance Commands
-
-```bash
-# Check map status
-sqlite3 ~/.claude/file-map.db \
-  "SELECT COUNT(*) as files, 
-   (SELECT COUNT(*) FROM updates WHERE project_id = 2) as updates
-   FROM files WHERE project_id = 2"
-
-# View recent updates
-sqlite3 ~/.claude/file-map.db \
-  "SELECT file_key, datetime, changes FROM updates
-   WHERE project_id = 2 ORDER BY datetime DESC LIMIT 10"
-
-# Manual sync (if hook didn't run)
-~/.claude/scripts/sync-file-map.sh
-
-# Register new files (run after adding new source files)
+# register newly added source files
 /init-project
 ```
 
@@ -124,16 +122,17 @@ sqlite3 ~/.claude/file-map.db \
 
 ## 6. Verification
 
-Run this to confirm setup:
 ```bash
-# Check SessionStart hook is active
+# hook active
 grep -A5 'SessionStart' ~/.claude/settings.json
 
-# Check sync script exists and is executable
-ls -l ~/.claude/scripts/sync-file-map.sh
+# scripts symlinked to the dotfiles repo
+ls -l ~/.claude/scripts/
 
-# Check memory was updated
-cat ~/.claude/projects/-Users-kristian-Documents-projects-openresto/memory/feedback_pre_edit_protocol.md | grep -i "post-edit"
+# schema current: expect decisions, files, imports, notes, projects — and no updates
+sqlite3 ~/.claude/file-map.db "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"
+
+# path uniqueness enforced (prevents the duplicate-key rows that bit us once)
+sqlite3 ~/.claude/file-map.db \
+  "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_files_path_unique'"
 ```
-
-All should return valid output. If any fail, setup is incomplete.

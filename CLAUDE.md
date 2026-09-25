@@ -75,13 +75,31 @@ sqlite3 ~/.claude/file-map.db \
    AND (description LIKE '%<keyword>%' OR path LIKE '%<keyword>%')"
 ```
 
-### Check File History
+### Check What Changed
+
+Change history lives in git, not the file map:
+
+```bash
+git log -5 --oneline -- <path>
+```
+
+### Standing Decisions
+
+Constraints that govern future changes. Read these before editing anything they scope.
 
 ```bash
 sqlite3 ~/.claude/file-map.db \
-  "SELECT datetime, changes FROM updates
-   WHERE project_id = <project_id> AND file_key = '<key>'
-   ORDER BY datetime DESC LIMIT 5"
+  "SELECT date, scope_key, what, why FROM decisions
+   WHERE project_id = <project_id> ORDER BY date DESC"
+```
+
+### Who Imports This File
+
+```bash
+sqlite3 ~/.claude/file-map.db \
+  "SELECT f.key, f.path, f.description FROM imports i
+   JOIN files f ON f.key = i.from_key AND f.project_id = i.project_id
+   WHERE i.project_id = <project_id> AND i.to_key = '<key>'"
 ```
 
 ### Register New File
@@ -92,12 +110,34 @@ sqlite3 ~/.claude/file-map.db \
    VALUES ('<key>', <project_id>, '<rel_path>', '<description>', '<exports>')"
 ```
 
-### Log a Change
+### Record a Decision
+
+Only for choices that cannot be recovered by reading the code: a constraint that
+governs future work, an alternative tried and rejected, a workaround whose reason
+is external. Never log that a file was edited — git already has that.
 
 ```bash
 sqlite3 ~/.claude/file-map.db \
-  "INSERT INTO updates (project_id, file_key, datetime, changes)
-   VALUES (<project_id>, '<key>', '<YYYY/MM/DD HH:mm>', '<what changed>')"
+  "INSERT INTO decisions (project_id, scope_key, date, what, why, alternatives)
+   VALUES (<project_id>, '<key|dir|NULL>', '<YYYY/MM/DD HH:mm>', '<what>', '<why>', '<rejected>')"
+```
+
+### Refresh a Stale Description
+
+A row whose `content_hash` differs from its `desc_hash` has changed since its
+description was written. When you open such a file, rewrite the description in the
+same pass — the content is already in context, so it costs nothing extra.
+
+```bash
+# list stale rows
+sqlite3 ~/.claude/file-map.db \
+  "SELECT key, path FROM files
+   WHERE project_id = <project_id> AND content_hash IS NOT desc_hash"
+
+# refresh one
+sqlite3 ~/.claude/file-map.db \
+  "UPDATE files SET description='<new>', exports='<new>', desc_hash=content_hash
+   WHERE project_id = <project_id> AND key = '<key>'"
 ```
 
 ### Cross-Project Queries
@@ -115,12 +155,14 @@ sqlite3 ~/.claude/file-map.db "SELECT id, path, session_id FROM projects;"
 ## Pre-Edit Protocol
 
 1. Query file map by keyword — `exports` often enough to act without opening the file
-2. Check recent history — understand what changed last
+2. Check standing decisions scoped to the file or its directory — they may rule the change out
 3. Only then open the file — never read speculatively
 
 ## Update Protocol
 
-1. Log change: INSERT INTO updates (UTC+0 datetime)
-2. If new file: INSERT INTO files first
-3. If project conventions/architecture changed: update the project's CLAUDE.md
-4. Never put project-specific content in this file
+1. If new file: INSERT INTO files
+2. If the description no longer fits what you just read: rewrite it and set `desc_hash = content_hash`
+3. If a non-obvious choice was made: INSERT INTO decisions (UTC+0 datetime)
+4. Never log what changed — that is git's job, not the map's
+5. If project conventions/architecture changed: update the project's CLAUDE.md
+6. Never put project-specific content in this file
