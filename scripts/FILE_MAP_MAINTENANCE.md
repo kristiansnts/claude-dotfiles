@@ -57,7 +57,32 @@ is deliberate: existing descriptions were grandfathered rather than flagging all
 
 ---
 
-## 3. Dependency edges
+## 3. Registering files
+
+**Script:** `~/.claude/scripts/register-files.py`
+
+Registration is mechanical — key from the path, exports from a grep, hash from git
+— so it does not need an agent. Sync calls it for any changed file it finds
+unmapped, and a full pass is `register-files.py <project_id>` (add `--dry-run` to
+look first).
+
+Rows land with an **empty description and a NULL desc_hash**, which reads as stale.
+The agent writes the description when it next opens the file, exactly as it does
+for one that has gone out of date.
+
+This split is why the map stops drifting. Previously both halves lived in
+`/init-project`, so the mechanical half waited on the half needing judgement, and
+files added after the last scan were skipped silently — 1,715 of them had piled up
+across 19 projects by the time this was written.
+
+Excluded: `node_modules`, `vendor`, `dist`, `build`, `out`, `public`, `storage`,
+`.next`, `.expo`, `.turbo`, caches, and any `plugins/`, `locale(s)/`, `i18n/` or
+`lang/` directory. Those last four matter more than they look: one project carried
+135 copies of a moment.js locale under `public/`.
+
+---
+
+## 4. Dependency edges
 
 **Script:** `~/.claude/scripts/extract-imports.py`
 
@@ -90,7 +115,7 @@ sqlite3 ~/.claude/file-map.db \
 
 ---
 
-## 4. Recording decisions
+## 5. Recording decisions
 
 This replaces the old post-edit logging rule, which recorded that a file was
 touched — information git already had, and which said nothing about why.
@@ -110,12 +135,12 @@ Decisions are never deleted by sync, including when the file they scope is prune
 
 ---
 
-## 5. Flow
+## 6. Flow
 
 ```
 Session start
   ↓
-sync-file-map.sh: hash changed files, prune deleted ones, advance watermark
+sync-file-map.sh: hash changed files, register new ones, prune deleted, rebuild edges
   ↓
 Agent sees FILES_MAPPED, DESCRIPTIONS_STALE, DECISIONS_RECORDED
   ↓
@@ -128,7 +153,7 @@ After deciding something non-obvious: INSERT INTO decisions
 
 ---
 
-## 6. Maintenance commands
+## 7. Maintenance commands
 
 ```bash
 # status for one project
@@ -153,7 +178,7 @@ done
 
 ---
 
-## 7. Verification
+## 8. Verification
 
 ```bash
 # hook active

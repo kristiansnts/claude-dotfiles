@@ -89,6 +89,17 @@ Outside a git repo, leave both hashes NULL — staleness tracking needs git.
 
 Process files in batches — 10 inserts per sqlite3 call using multiple VALUES or semicolons to stay efficient.
 
+For a large codebase, register everything mechanically first and then describe only
+what matters:
+
+```bash
+~/.claude/scripts/register-files.py <project_id>
+```
+
+That fills key, path, exports and hash for every unmapped file, leaving each
+description empty and therefore stale. Sync runs the same script for new files from
+then on, so this phase never has to catch up again.
+
 ---
 
 ## Phase 3b — Build the dependency graph

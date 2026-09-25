@@ -107,6 +107,10 @@ sqlite3 ~/.claude/file-map.db \
 
 ### Register New File
 
+Sync registers new files automatically via `register-files.py`, leaving the
+description empty so it shows up as stale. Insert by hand only when writing a real
+description at the same time:
+
 ```bash
 sqlite3 ~/.claude/file-map.db \
   "INSERT INTO files (key, project_id, path, description, exports)

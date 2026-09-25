@@ -65,6 +65,7 @@ echo "Found $(printf '%s\n' "$CHANGED_FILES" | wc -l | xargs) changed files"
 stale=0
 pruned=0
 touched=()
+newfiles=()
 while IFS= read -r file_path; do
   # Skip non-source files
   case "$file_path" in
@@ -76,8 +77,11 @@ while IFS= read -r file_path; do
   FILE_KEY=$(sqlite3 "$DB" \
     "SELECT key FROM files WHERE project_id = $PROJECT_ID AND path = '$esc' LIMIT 1" 2>/dev/null || echo "")
 
-  # Not mapped yet — /init-project registers new files with a real description
-  [ -z "$FILE_KEY" ] && continue
+  # Not mapped yet — collect it; registration happens in one pass below
+  if [ -z "$FILE_KEY" ]; then
+    [ -f "$file_path" ] && newfiles+=("$file_path")
+    continue
+  fi
 
   # Gone from disk: prune the row and any dependency edges touching it.
   # Authored rows (decisions, notes) are deliberately left alone.
@@ -101,9 +105,22 @@ while IFS= read -r file_path; do
   touched+=("$file_path")
 done <<< "$CHANGED_FILES"
 
+# Register files that appeared since the last scan. Registration is mechanical —
+# key, exports and hash — so it does not wait on /init-project. The description is
+# left empty and desc_hash NULL, which reads as stale, so an agent writes it when
+# it next opens the file.
+# (bash 3.2 on macOS errors on "${arr[@]}" when empty under set -u)
+registered=0
+if [ ${#newfiles[@]} -gt 0 ] && [ -x "$HOME/.claude/scripts/register-files.py" ]; then
+  if python3 "$HOME/.claude/scripts/register-files.py" \
+       "$PROJECT_ID" "$PROJECT_PATH" --only "${newfiles[@]}" >/dev/null 2>&1; then
+    registered=${#newfiles[@]}
+    touched+=("${newfiles[@]}")
+  fi
+fi
+
 # Rebuild dependency edges for the files that changed. Skipped silently if the
 # extractor or python3 is unavailable — the rest of the sync still stands.
-# (bash 3.2 on macOS errors on "${arr[@]}" when empty under set -u)
 if [ ${#touched[@]} -gt 0 ] && [ -x "$HOME/.claude/scripts/extract-imports.py" ]; then
   python3 "$HOME/.claude/scripts/extract-imports.py" \
     "$PROJECT_ID" "$PROJECT_PATH" --changed "${touched[@]}" 2>/dev/null || true
@@ -116,4 +133,4 @@ TOTAL_STALE=$(sqlite3 "$DB" \
 
 EDGES=$(sqlite3 "$DB" "SELECT COUNT(*) FROM imports WHERE project_id=$PROJECT_ID")
 
-echo "Sync complete — $stale touched, $pruned pruned, $TOTAL_STALE awaiting description refresh, $EDGES edges"
+echo "Sync complete — $stale touched, $registered registered, $pruned pruned, $TOTAL_STALE awaiting description refresh, $EDGES edges"
