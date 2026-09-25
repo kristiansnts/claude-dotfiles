@@ -17,10 +17,16 @@ mkdir -p "$CLAUDE/scripts" "$CLAUDE/skills/init-project" "$CLAUDE/hooks"
 ln -sf "$DOTFILES/CLAUDE.md"                    "$CLAUDE/CLAUDE.md"
 ln -sf "$DOTFILES/RTK.md"                       "$CLAUDE/RTK.md"
 ln -sf "$DOTFILES/scripts/init-project.sh"      "$CLAUDE/scripts/init-project.sh"
+ln -sf "$DOTFILES/scripts/sync-file-map.sh"     "$CLAUDE/scripts/sync-file-map.sh"
+ln -sf "$DOTFILES/scripts/session-start.sh"     "$CLAUDE/scripts/session-start.sh"
+ln -sf "$DOTFILES/scripts/FILE_MAP_MAINTENANCE.md" "$CLAUDE/scripts/FILE_MAP_MAINTENANCE.md"
 ln -sf "$DOTFILES/skills/init-project/SKILL.md" "$CLAUDE/skills/init-project/SKILL.md"
 ln -sf "$DOTFILES/hooks/rtk-rewrite.sh"         "$CLAUDE/hooks/rtk-rewrite.sh"
 
-chmod +x "$CLAUDE/scripts/init-project.sh" "$CLAUDE/hooks/rtk-rewrite.sh"
+chmod +x "$CLAUDE/scripts/init-project.sh" \
+         "$CLAUDE/scripts/sync-file-map.sh" \
+         "$CLAUDE/scripts/session-start.sh" \
+         "$CLAUDE/hooks/rtk-rewrite.sh"
 
 # ── Generate settings.json with correct HOME path ────────────────────────────
 if [ -f "$CLAUDE/settings.json" ]; then
